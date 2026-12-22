@@ -47,6 +47,9 @@ pub struct PropCtx {
     /// The theme's complex-script fonts (`a:cs`), which the `…Bidi` theme slots fall back on.
     pub major_cs: String,
     pub minor_cs: String,
+    pub major_ea: String,
+    pub minor_ea: String,
+    pub ea_script: Option<&'static str>,
     /// The theme's per-script fonts (`a:font script="Arab" typeface="…"`).
     pub major_scripts: Vec<(String, String)>,
     pub minor_scripts: Vec<(String, String)>,
@@ -156,6 +159,20 @@ impl PropCtx {
         (!latin.is_empty()).then(|| latin.clone())
     }
 
+    fn east_asian_theme_font(&self, slot: &str, run_script: Option<&'static str>) -> Option<String> {
+        let (ea, scripts) = match slot {
+            "majorEastAsia" => (&self.major_ea, &self.major_scripts),
+            "minorEastAsia" => (&self.minor_ea, &self.minor_scripts),
+            _ => return None,
+        };
+        if let Some(script) = run_script.or(self.ea_script)
+            && let Some((_, face)) = scripts.iter().find(|(s, _)| s == script)
+        {
+            return Some(face.clone());
+        }
+        (!ea.is_empty()).then(|| ea.clone())
+    }
+
     /// The font a `majorBidi`/`minorBidi` theme slot names. Measured in Word for Mac: the theme's
     /// font for the script of the settings' `w:themeFontLang/@w:bidi` (its `a:latin` for a Latin
     /// language), else the theme's `a:cs`, else Times New Roman; with no bidi language there,
@@ -241,9 +258,16 @@ impl PropCtx {
                     // The complex-script font (Persian, Arabic, Hebrew text). A `w:cstheme` font is
                     // left to inherit: the theme's per-script fonts aren't read.
                     c.font_cs = k.attr("w:cs").filter(|f| !f.is_empty() && f.len() < 256).map(str::to_string);
-                    // The East Asian font (Chinese, Japanese, Korean text). A `w:eastAsiaTheme` font
-                    // is left to inherit, like `w:cstheme`.
-                    c.font_ea = k.attr("w:eastAsia").filter(|f| !f.is_empty() && f.len() < 256).map(str::to_string);
+                    let run_script = e
+                        .child("w:lang")
+                        .and_then(|l| l.attr("w:eastAsia"))
+                        .filter(|tag| tag.len() < 64)
+                        .map(lang_script)
+                        .filter(|s| matches!(*s, "Hans" | "Hant" | "Jpan" | "Hang"));
+                    c.font_ea = k
+                        .attr("w:eastAsiaTheme")
+                        .and_then(|slot| self.east_asian_theme_font(slot, run_script))
+                        .or_else(|| k.attr("w:eastAsia").filter(|f| !f.is_empty() && f.len() < 256).map(str::to_string));
                 }
                 "w:b" => c.bold = Some(on_off(k)),
                 "w:bCs" => c.bold_cs = Some(on_off(k)),

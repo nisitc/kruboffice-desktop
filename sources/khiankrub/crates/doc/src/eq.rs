@@ -103,6 +103,116 @@ pub fn parse_overstrike(instr: &str) -> Option<Overstrike> {
     Some(Overstrike { align, args })
 }
 
+/// Word's legacy Phonetic Guide, stored as an EQ overstrike with one raised argument.
+pub struct PhoneticGuide {
+    pub base: String,
+    pub reading: String,
+    pub align: crate::para::RubyAlign,
+    pub size: Option<f32>,
+    pub raise: f32,
+    pub font: Option<String>,
+}
+
+/// Consume an ASCII field keyword (switches are case-insensitive).
+fn keyword<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let text = text.trim_start();
+    text.get(..key.len())?.eq_ignore_ascii_case(key).then(|| text.get(key.len()..)).flatten()
+}
+
+/// Read literal text up to a delimiter, decoding EQ's escaped punctuation.
+fn literal(text: &str, stop: impl Fn(char) -> bool) -> Option<(String, &str, char)> {
+    let mut chars = text.char_indices();
+    let mut out = String::new();
+    while let Some((i, c)) = chars.next() {
+        if stop(c) {
+            return Some((out, text.get(i + c.len_utf8()..)?, c));
+        }
+        match c {
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                if !matches!(escaped, '\\' | '(' | ')' | ',' | ';') {
+                    return None;
+                }
+                out.push(escaped);
+            }
+            '(' | ')' | '\r' | '\n' | '\u{fffc}' => return None,
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+impl PhoneticGuide {
+    pub fn parse(instr: &str) -> Option<Self> {
+        use crate::para::RubyAlign;
+        if instr.len() > 16 * 1024 {
+            return None;
+        }
+        let mut rest = keyword(instr, "eq")?;
+        let (mut align, mut size, mut font) = (None, None, None);
+        // The Word-generated general-format switches precede the overstrike.
+        while let Some(v) = keyword(rest, r"\*") {
+            let v = v.trim_start();
+            if let Some(quoted) = v.strip_prefix('"') {
+                let (name, tail) = quoted.split_once('"')?;
+                let family = keyword(name, "Font:")?.trim();
+                if family.is_empty() || family.len() >= 256 {
+                    return None;
+                }
+                font = Some(family.to_string());
+                rest = tail;
+                continue;
+            }
+            let end = v.find(|c: char| c.is_whitespace() || c == '\\').unwrap_or(v.len());
+            let option = v.get(..end)?;
+            if let Some(n) = keyword(option, "hps") {
+                size = n.parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0).map(|s| (s * 0.5).clamp(1.0, 1584.0));
+                size?;
+            } else if let Some(n) = keyword(option, "jc") {
+                align = Some(match n {
+                    "0" => RubyAlign::Center,
+                    "1" => RubyAlign::DistributeLetter,
+                    "2" => RubyAlign::DistributeSpace,
+                    "3" => RubyAlign::Left,
+                    "4" => RubyAlign::Right,
+                    "5" => RubyAlign::RightVertical,
+                    _ => return None,
+                });
+            } else {
+                return None;
+            }
+            rest = v.get(end..)?;
+        }
+        let mut rest = keyword(rest, r"\o")?;
+        let mut overstrike_align = RubyAlign::Center;
+        for (switch, value) in
+            [(r"\al", RubyAlign::Left), (r"\ar", RubyAlign::Right), (r"\ac", RubyAlign::Center), (r"\ad", RubyAlign::DistributeSpace)]
+        {
+            if let Some(tail) = keyword(rest, switch) {
+                overstrike_align = value;
+                rest = tail;
+                break;
+            }
+        }
+        let raised = keyword(keyword(rest.trim_start().strip_prefix('(')?, r"\s")?, r"\up")?;
+        let (raise, text) = raised.split_once('(')?;
+        let raise = raise.trim().parse::<f32>().ok().filter(|p| p.is_finite() && *p >= 0.0)?.min(1584.0);
+        let (reading, tail, _) = literal(text, |c| c == ')')?;
+        let tail = tail.trim_start();
+        let tail = tail.strip_prefix(',').or_else(|| tail.strip_prefix(';'))?;
+        let (base, end, delimiter) = literal(tail, |c| matches!(c, ')' | ',' | ';'))?;
+        if delimiter != ')' || !end.trim().is_empty() || base.trim().is_empty() || reading.trim().is_empty() {
+            return None;
+        }
+        // A bare displaced overstrike can be an ordinary equation. Word-generated guides carry
+        // metadata; also accept hand-authored guides over East Asian text without that metadata.
+        if align.is_none() && size.is_none() && font.is_none() && !base.chars().any(is_full_width) {
+            return None;
+        }
+        Some(Self { base: base.trim().to_string(), reading, align: align.unwrap_or(overstrike_align), size, raise, font })
+    }
+}
+
 /// An argument's text: escapes (`\,` `\(` `\)` `\\`) become the character, nested switches
 /// (`\s\up4(…)`) and their brackets are dropped, leaving what they show.
 fn arg_text(s: &str) -> String {
@@ -289,6 +399,15 @@ pub fn fits_enclosure(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_numeric_and_malformed_overstrikes_as_eq_fields() {
+        assert!(PhoneticGuide::parse(r"EQ \o(\s\up 5(1),2)").is_none());
+        assert!(PhoneticGuide::parse(r"EQ \* hps16 \o(\s\up 8(nǐ),你,好)").is_none());
+        assert!(PhoneticGuide::parse(r"EQ \* hps16 \o(\s\up 8(nǐ),你) \f(1,2)").is_none());
+        let guide = PhoneticGuide::parse(r#"EQ \* jc2 \* "Font:Arial" \* hps16 \o\ad(\s\up 16(nǐ\, hǎo),你好)"#).unwrap();
+        assert_eq!((guide.base.as_str(), guide.reading.as_str(), guide.size), ("你好", "nǐ, hǎo", Some(8.0)));
+    }
 
     #[test]
     fn parses_word_enclosures_and_general_overstrike() {

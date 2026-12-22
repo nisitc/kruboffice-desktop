@@ -28,6 +28,13 @@ fn substitutes(family: &str) -> &'static [&'static str] {
     const SANS: &[&str] = &["Carlito", "Helvetica Neue", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Source Sans 3"];
     const SERIF: &[&str] = &["Caladea", "Times New Roman", "Liberation Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Source Serif 4"];
     const MONO: &[&str] = &["Courier New", "Liberation Mono", "Menlo", "Consolas", "DejaVu Sans Mono", "JetBrains Mono"];
+    const CHINESE_SC_SERIF: &[&str] =
+        &["SimSun", "Songti SC", "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", "Microsoft YaHei", "Noto Sans CJK SC"];
+    const CHINESE_TC_SERIF: &[&str] =
+        &["PMingLiU", "MingLiU", "Songti TC", "Noto Serif CJK TC", "Noto Serif TC", "Source Han Serif TC", "Microsoft JhengHei", "Noto Sans CJK TC"];
+    const CHINESE_SC_SANS: &[&str] =
+        &["Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "SimHei", "SimSun"];
+    const CHINESE_TC_SANS: &[&str] = &["Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC", "PMingLiU"];
     const ARIAL: &[&str] = &["Liberation Sans", "Helvetica", "Helvetica Neue", "Arimo", "Source Sans 3"];
     const TIMES: &[&str] = &["Liberation Serif", "Times", "Tinos", "Source Serif 4"];
     // Word's symbol fonts (Symbol, Wingdings…) are proprietary: their characters are drawn as their
@@ -102,6 +109,31 @@ fn substitutes(family: &str) -> &'static [&'static str] {
         return ARABIC_SANS;
     }
     match f.as_str() {
+        "simsun"
+        | "宋体"
+        | "nsimsun"
+        | "新宋体"
+        | "fangsong"
+        | "仿宋"
+        | "kaiti"
+        | "楷体"
+        | "songti sc"
+        | "noto serif cjk sc"
+        | "noto serif sc"
+        | "source han serif sc" => CHINESE_SC_SERIF,
+        "pmingliu"
+        | "新細明體"
+        | "mingliu"
+        | "細明體"
+        | "dfkai-sb"
+        | "標楷體"
+        | "songti tc"
+        | "noto serif cjk tc"
+        | "noto serif tc"
+        | "source han serif tc" => CHINESE_TC_SERIF,
+        "microsoft yahei" | "微软雅黑" | "simhei" | "黑体" | "dengxian" | "等线" | "pingfang sc" | "noto sans cjk sc" | "noto sans sc"
+        | "source han sans sc" => CHINESE_SC_SANS,
+        "microsoft jhenghei" | "微軟正黑體" | "pingfang tc" | "noto sans cjk tc" | "noto sans tc" | "source han sans tc" => CHINESE_TC_SANS,
         "palatino linotype" | "book antiqua" | "palatino" => PALATINO,
         "arial" | "helvetica" | "arial nova" => ARIAL,
         "times new roman" | "times" => TIMES,

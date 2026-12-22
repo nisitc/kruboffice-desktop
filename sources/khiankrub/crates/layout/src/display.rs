@@ -874,7 +874,17 @@ fn lines(
                 continue;
             }
             if let Some(h) = st.rc.highlight.or(st.rc.shading) {
-                out.push(Draw::Fill { rect: Rect::new(x + cx, top, (nx - cx).max(0.0), line.height), color: h, alpha, text_bg: true });
+                let ruby = pl.rubies.binary_search_by_key(&k, |r| r.cluster).is_ok();
+                let (y0, y1) = if ruby && st.rc.highlight.is_some() {
+                    // Word highlights the guide and base as a unit. Automatic and minimum
+                    // spacing leave extra leading unpainted. Exact spacing can extend the band.
+                    let y0 = base - st.ascent.max(c.obj_h) - st.shift;
+                    let y1 = base + st.descent.max(c.obj_d) - st.shift;
+                    if matches!(pl.rp.line_spacing, wordcraft_doc::props::LineSpacing::Exactly(_)) { (y0.min(top), y1.max(bottom)) } else { (y0, y1) }
+                } else {
+                    (top, bottom)
+                };
+                out.push(Draw::Fill { rect: Rect::new(x + cx, y0, (nx - cx).max(0.0), (y1 - y0).max(0.0)), color: h, alpha, text_bg: true });
             }
             let b = st.rc.border;
             if let Some((ob, x0, x1)) = open.as_mut()
@@ -892,6 +902,32 @@ fn lines(
         }
         if let Some((ob, x0, x1)) = open {
             char_box(&ob, x0, x1, top, bottom, alpha, out);
+        }
+        for r in pl.rubies.iter().filter(|r| (line.c0..line.c1).contains(&r.cluster)) {
+            let Some(bst) = pl.clusters.get(r.cluster).and_then(|c| pl.styles.get(c.style as usize)) else { continue };
+            if bst.rc.del.is_some() && (!opts.markup || opts.revisions.hides_deletions()) {
+                continue;
+            }
+            let styles = || r.glyphs.iter().filter_map(|(si, _)| pl.styles.get(*si as usize));
+            let Some(color) = styles().find_map(|st| st.rc.highlight.or(st.rc.shading)) else { continue };
+            if Some(color) == bst.rc.highlight.or(bst.rc.shading) {
+                // A shared base/guide highlight spans the whole line box in Word.
+                continue;
+            }
+            let y = base - bst.shift - r.raise;
+            let asc = styles().map(|st| st.ascent).fold(0.0, f32::max);
+            let desc = styles().map(|st| st.descent).fold(0.0, f32::max);
+            let y0 = y - asc;
+            let y1 = y + desc;
+            let cx = x + line.cl_left(r.cluster).unwrap_or(0.0);
+            if y1 > y0 && !r.reading_span.is_empty() {
+                out.push(Draw::Fill {
+                    rect: Rect::new(cx + r.reading_span.start, y0, r.reading_span.end - r.reading_span.start, y1 - y0),
+                    color,
+                    alpha,
+                    text_bg: true,
+                });
+            }
         }
         // With formatting marks on, a small square in the margin beside the first line of a
         // paragraph that keeps with the next one, keeps its lines together or starts a page, as
@@ -928,7 +964,15 @@ fn lines(
                 text_bg: None,
             });
         }
-        // Glyph runs grouped by style.
+        // Glyph runs grouped by style. A ruby base is one layout cluster and may use several faces.
+        let ruby_base_styles = |k| {
+            pl.rubies
+                .binary_search_by_key(&k, |r| r.cluster)
+                .ok()
+                .and_then(|i| pl.rubies.get(i))
+                .map(|r| r.base_styles.as_slice())
+                .filter(|s| !s.is_empty())
+        };
         let mut k = line.c0;
         while k < line.c1 {
             let Some(c) = pl.clusters.get(k) else { break };
@@ -949,9 +993,10 @@ fn lines(
             let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(n_glyphs);
             let symbol_font = wordcraft_doc::symbol_fonts::is_symbol_font(&st.rc.font);
             let run_start = k;
+            let mixed = ruby_base_styles(k);
             while k < line.c1 {
                 let Some(c) = pl.clusters.get(k) else { break };
-                if c.style != si {
+                if c.style != si || (k != run_start && (mixed.is_some() || ruby_base_styles(k).is_some())) {
                     break;
                 }
                 let cx = x + line.cl_left(k).unwrap_or(0.0);
@@ -1081,34 +1126,48 @@ fn lines(
                 }
                 continue;
             }
-            if del_mark == Some(DeleteMark::Hash) {
-                // Each deleted character shows as #.
-                let gid = st.face.glyph_for('#');
-                for g in &mut glyphs {
-                    g.0 = gid;
+            let mut draw_glyphs = |style: &crate::para::StyleRun, mut glyphs: Vec<(u32, f32, f32)>, text, ranges| {
+                if glyphs.is_empty() {
+                    return;
                 }
-            }
-            // WordArt effects draw the letters from their outlines; the glyphs stay, invisible,
-            // for the PDF's text.
-            let art = rc.text_effects.as_ref().filter(|_| ins.is_none() && del.is_none() && !glyphs.is_empty());
-            if let Some(fx) = art {
-                let path = crate::wordart::glyph_path(&st.face, st.size, &glyphs, st.synth_italic);
-                out.push(Draw::Art { path, fx: fx.clone(), color, alpha });
-            }
-            if !glyphs.is_empty() {
+                for g in &mut glyphs {
+                    g.2 += st.shift - style.shift;
+                    if del_mark == Some(DeleteMark::Hash) {
+                        g.0 = style.face.glyph_for('#');
+                    }
+                }
+                let art = rc.text_effects.as_ref().filter(|_| ins.is_none() && del.is_none());
+                if let Some(fx) = art {
+                    let path = crate::wordart::glyph_path(&style.face, style.size, &glyphs, style.synth_italic);
+                    out.push(Draw::Art { path, fx: fx.clone(), color, alpha });
+                }
                 out.push(Draw::Glyphs {
-                    face: st.face,
-                    size: st.size,
+                    face: style.face,
+                    size: style.size,
                     glyphs,
                     color,
                     alpha: if art.is_some() { 0.0 } else { alpha },
-                    synth_bold: st.synth_bold || ins_mark == Some(InsertMark::Bold),
-                    synth_italic: st.synth_italic || ins_mark == Some(InsertMark::Italic),
+                    synth_bold: style.synth_bold || ins_mark == Some(InsertMark::Bold),
+                    synth_italic: style.synth_italic || ins_mark == Some(InsertMark::Italic),
                     text,
                     link: rc.link.clone(),
                     ranges,
                     text_bg,
                 });
+            };
+            if let Some(styles) = mixed.filter(|s| s.len() == glyphs.len()) {
+                let mut start = 0;
+                for group in styles.chunk_by(|a, b| a == b) {
+                    let end = start + group.len();
+                    if let (Some(style), Some(glyphs), Some(ranges)) =
+                        (group.first().and_then(|i| pl.styles.get(*i as usize)), glyphs.get(start..end), ranges.get(start..end))
+                    {
+                        draw_glyphs(style, glyphs.to_vec(), text.clone(), ranges.to_vec());
+                    }
+                    start = end;
+                }
+            } else {
+                draw_glyphs(st, glyphs, text, ranges);
             }
             // Decorations across the run (underline skips trailing spaces of the line). Right-to-left
             // text inside a run can split it into several visual spans.
@@ -1257,7 +1316,7 @@ fn lines(
         // Ruby (Phonetic Guide) text over its base text, in runs of one style.
         for r in pl.rubies.iter().filter(|r| (line.c0..line.c1).contains(&r.cluster)) {
             let Some(bst) = pl.clusters.get(r.cluster).and_then(|c| pl.styles.get(c.style as usize)) else { continue };
-            if bst.rc.del.is_some() && !opts.markup {
+            if bst.rc.del.is_some() && (!opts.markup || opts.revisions.hides_deletions()) {
                 continue;
             }
             let cx = x + line.cl_left(r.cluster).unwrap_or(0.0);

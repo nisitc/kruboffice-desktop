@@ -43,6 +43,76 @@ fn docx(body: &str, doc_rels: &[(&str, &str, &str)], extra: &[(&str, &str)]) -> 
     zip(&entries)
 }
 
+#[test]
+fn chinese_phonetic_guides_import_and_round_trip_with_mixed_text() {
+    let doc = read_body(
+        r#"
+        <w:p>
+          <w:pPr><w:spacing w:line="720" w:lineRule="atLeast"/><w:jc w:val="center"/></w:pPr>
+          <w:r><w:t xml:space="preserve">ไทย English </w:t></w:r>
+          <w:r><w:rPr><w:highlight w:val="yellow"/><w:rFonts w:eastAsia="SimSun"/></w:rPr>
+            <w:ruby><w:rubyPr><w:rubyAlign w:val="center"/><w:hps w:val="16"/><w:hpsRaise w:val="32"/>
+              <w:hpsBaseText w:val="32"/><w:lid w:val="zh-CN"/></w:rubyPr>
+              <w:rt><w:r><w:rPr><w:rFonts w:ascii="Arial"/></w:rPr><w:t>nǐ</w:t></w:r>
+                    <w:r><w:t xml:space="preserve"> hǎo</w:t></w:r></w:rt>
+              <w:rubyBase><w:r><w:t>你好</w:t></w:r></w:rubyBase>
+            </w:ruby>
+          </w:r>
+          <w:r><w:t>，</w:t></w:r>
+          <w:r><w:rPr><w:sz w:val="32"/><w:rFonts w:eastAsia="SimSun"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>
+          <w:r><w:instrText xml:space="preserve"> EQ \* jc2 \* "Font:Times New Roman" \* hps16 </w:instrText></w:r>
+          <w:r><w:instrText xml:space="preserve">\o\ad(\s\up 16(zhōng wén);中文) </w:instrText></w:r>
+          <w:r><w:fldChar w:fldCharType="end"/></w:r>
+          <w:fldSimple w:instr="EQ \f(1,2)"><w:r><w:t>½</w:t></w:r></w:fldSimple>
+          <w:fldSimple w:instr="eq \o\al(\s\up9(lǜ),绿)"/>
+        </w:p>
+    "#,
+    );
+    let check = |d: &Document| {
+        use wordcraft_doc::para::RubyAlign;
+        use wordcraft_doc::props::{Highlight, LineSpacing};
+        let p = paras(d)[0];
+        assert_eq!(p.plain_text(), "ไทย English 你好，中文½绿");
+        assert_eq!(p.props.align, Some(Align::Center));
+        assert_eq!(p.props.line_spacing, Some(LineSpacing::AtLeast(36.0)));
+        let [a, b, fraction, simple] = p.objects.as_slice() else { panic!("objects: {:?}", p.objects) };
+        assert!(matches!(a, InlineObject::Ruby { ruby, raise, size, lang, props, .. }
+            if ruby == "nǐ hǎo" && *raise == 16.0 && *size == 8.0 && lang == "zh-CN" && props.font.as_deref() == Some("Arial")));
+        let base = p.props_of_char("ไทย English ".len());
+        assert_eq!(base.font_ea.as_deref(), Some("SimSun"));
+        assert_eq!(base.highlight, Some(Highlight::Yellow));
+        assert!(matches!(b, InlineObject::Ruby { ruby, align: RubyAlign::DistributeSpace, raise, size, props, .. }
+            if ruby == "zhōng wén" && *raise == 16.0 && *size == 8.0 && props.font.as_deref() == Some("Times New Roman")));
+        assert!(matches!(fraction, InlineObject::Field { instr, result, .. } if instr == r"EQ \f(1,2)" && result == "½"));
+        assert!(matches!(simple, InlineObject::Ruby { ruby, align: RubyAlign::Left, .. } if ruby == "lǜ"));
+    };
+    check(&doc);
+    check(&wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap());
+}
+
+#[test]
+fn east_asian_theme_uses_chinese_script_without_replacing_latin_or_thai() {
+    let theme = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <a:themeElements><a:fontScheme><a:minorFont><a:latin typeface="Arial"/><a:ea typeface="Fallback EA"/>
+        <a:font script="Hans" typeface="SimSun"/><a:font script="Hant" typeface="PMingLiU"/>
+      </a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+    let settings = format!(r#"<w:settings {W_NS}><w:themeFontLang w:eastAsia="zh-CN" w:bidi="th-TH"/></w:settings>"#);
+    let bytes = docx(
+        r#"<w:p><w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia" w:cs="Tahoma"/>
+        </w:rPr><w:t>English ไทย 中文</w:t></w:r><w:r>
+        <w:rPr><w:rFonts w:eastAsiaTheme="minorEastAsia"/><w:lang w:eastAsia="zh-Hant"/></w:rPr><w:t>繁體</w:t></w:r></w:p>"#,
+        &[("rId2", "theme", "theme/theme1.xml"), ("rId3", "settings", "settings.xml")],
+        &[("word/theme/theme1.xml", theme), ("word/settings.xml", &settings)],
+    );
+    let d = wordcraft_docx::read(&bytes).unwrap();
+    let p = paras(&d)[0];
+    let run = p.props_of_char(0);
+    assert_eq!(run.font.as_deref(), Some("Arial"));
+    assert_eq!(run.font_ea.as_deref(), Some("SimSun"));
+    assert_eq!(run.font_cs.as_deref(), Some("Tahoma"));
+    assert_eq!(p.props_of_char("English ไทย 中文".len()).font_ea.as_deref(), Some("PMingLiU"));
+}
+
 fn read_body(body: &str) -> Document {
     wordcraft_docx::read(&docx(body, &[], &[])).unwrap()
 }

@@ -5328,6 +5328,59 @@ fn ruby_text_sits_over_its_base_and_the_line_grows_to_fit() {
     assert!(b.x - a.x > 30.0, "{a:?} {b:?}");
 }
 
+#[test]
+fn chinese_ruby_respects_kinsoku_line_spacing_and_reading_highlight() {
+    use wordcraft_doc::para::RubyAlign;
+    use wordcraft_doc::props::{Align, CharProps, Highlight, LineSpacing};
+
+    let mut doc = Document::from_text("文，Thai ภาษาไทย");
+    let reading = "ha\u{030c}o";
+    doc.insert_object(
+        &Pos::body(0, "文".len()),
+        InlineObject::Ruby {
+            base: "好A".into(),
+            ruby: reading.into(),
+            align: RubyAlign::Center,
+            raise: 16.0,
+            size: 8.0,
+            base_size: 16.0,
+            lang: "zh-CN".into(),
+            props: Box::new(CharProps { highlight: Some(Highlight::Yellow), ..Default::default() }),
+        },
+        &CharProps { size: Some(16.0), ..Default::default() },
+    )
+    .unwrap();
+
+    for spacing in [LineSpacing::Multiple(0.7), LineSpacing::AtLeast(34.0), LineSpacing::Exactly(38.0)] {
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(spacing);
+        p.props.align = Some(Align::Center);
+        let l = lay(&doc);
+        let pl = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None }).unwrap();
+        let r = &pl.rubies[0];
+        assert!(pl.clusters[r.cluster - 1].break_after, "break between Han and ruby");
+        assert!(!pl.clusters[r.cluster].break_after, "keep the closing comma with the ruby");
+        assert!(pl.lines[0].baseline >= r.raise + 5.0);
+        match spacing {
+            LineSpacing::AtLeast(v) => assert!(pl.lines[0].height >= v),
+            LineSpacing::Exactly(v) => assert!((pl.lines[0].height - v).abs() < 0.01),
+            _ => {}
+        }
+        let items = display::page_display(&doc, &l.pages[0], &Default::default());
+        assert!(items.iter().any(|i| matches!(i, display::Draw::Fill { rect, color, text_bg: true, .. }
+            if *color == Rgb(255, 255, 0) && rect.h > 0.0 && rect.h < pl.lines[0].height)));
+        assert!(items.iter().any(|i| matches!(i, display::Draw::Glyphs { text, glyphs, size, .. }
+            if text == reading && *size == 8.0 && glyphs.iter().all(|g| g.0 != 0))));
+        if wordcraft_fonts::FontDb::global().fallback_for('好', 0).is_some() {
+            for ch in ["好", "A"] {
+                assert!(items.iter().any(|i| matches!(i, display::Draw::Glyphs { face, text, glyphs, ranges, .. }
+                    if text.contains("好A") && glyphs.iter().zip(ranges).any(|(g, r)|
+                        text.get(r.clone()) == Some(ch) && g.0 == face.glyph_for(ch.chars().next().unwrap()) && g.0 != 0))));
+            }
+        }
+    }
+}
+
 /// #354: `wrapText`. Left: text only to the left of a centred object (Square or Tight); Right:
 /// only to its right; Largest: only on its wider side.
 #[test]

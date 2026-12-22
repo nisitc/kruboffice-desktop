@@ -780,8 +780,7 @@ impl Reader<'_> {
         };
         let (base, base_props) = part("w:rubyBase");
         let (ruby, ruby_props) = part("w:rt");
-        let mut bp = base_props.unwrap_or_default();
-        (bp.link, bp.ins, bp.del) = (props.link.clone(), props.ins, props.del);
+        let bp = props.clone().overlaid(&base_props.unwrap_or_default());
         if base.is_empty() {
             return;
         }
@@ -792,7 +791,7 @@ impl Reader<'_> {
         let pr = k.child("w:rubyPr");
         let val = |n: &str| pr.and_then(|p| p.child(n)).and_then(|e| e.attr("w:val"));
         let pt = |n: &str| val(n).and_then(|v| measure(v, 2.0)).filter(|v| v.is_finite() && *v >= 0.0);
-        let mut rp = ruby_props.unwrap_or_default();
+        let mut rp = props.clone().overlaid(&ruby_props.unwrap_or_default());
         let base_size = pt("w:hpsBaseText").filter(|v| *v > 0.0).or(bp.size).unwrap_or(0.0).min(1584.0);
         let size = pt("w:hps").filter(|v| *v > 0.0).or(rp.size).unwrap_or(if base_size > 0.0 { base_size / 2.0 } else { 5.0 }).clamp(1.0, 1584.0);
         let raise = pt("w:hpsRaise").unwrap_or_else(|| wordcraft_doc::para::ruby_raise(0.0, base_size.max(size), size)).min(1584.0);
@@ -914,6 +913,29 @@ impl Reader<'_> {
                     Item::Obj(o) => self.emit_obj(sc, pb, *o, &p),
                 }
             }
+            return;
+        }
+        if !nested_in_instr
+            && f.form.is_empty()
+            && !f.buf.iter().any(|(it, _)| matches!(it, Item::Obj(_)))
+            && let Some(guide) = wordcraft_doc::eq::PhoneticGuide::parse(&f.instr)
+        {
+            let mut props = f.props;
+            if let Some((_, cached)) = f.buf.iter().find(|(it, _)| matches!(it, Item::Text(t) if t == &guide.base)) {
+                props = props.overlaid(cached);
+            }
+            let base_size = props.size.unwrap_or(0.0);
+            let obj = InlineObject::Ruby {
+                base: clean_text(&guide.base),
+                ruby: clean_text(&guide.reading),
+                align: guide.align,
+                size: guide.size.unwrap_or(if base_size > 0.0 { base_size * 0.5 } else { 5.0 }),
+                raise: guide.raise,
+                base_size,
+                lang: props.lang.clone().unwrap_or_default(),
+                props: Box::new(CharProps { font: guide.font, ..Default::default() }),
+            };
+            self.emit_obj(sc, pb, obj, &props);
             return;
         }
         let mut result = String::new();

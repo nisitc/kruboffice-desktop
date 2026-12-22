@@ -298,6 +298,10 @@ pub struct RubyLayout {
     /// The ruby text and each glyph's byte range in it.
     pub text: String,
     pub ranges: Vec<std::ops::Range<usize>>,
+    /// The extent of the reading, including spaces, for its character background.
+    pub reading_span: std::ops::Range<f32>,
+    /// Base glyph styles when the base uses more than one face.
+    pub base_styles: Vec<u32>,
     /// The ruby's baseline above the base text's, points.
     pub raise: f32,
 }
@@ -935,8 +939,8 @@ impl<'a> Builder<'a> {
             .font_ea
             .as_deref()
             .filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian))
-            .map(|f| (f, wordcraft_fonts::word::resolve(f, rc.bold, rc.italic)));
-        let primary_ea = wanted_ea.filter(|(_, r)| !r.substituted).map(|(_, r)| r.face);
+            .map(|f| (f, wordcraft_fonts::word::resolve(lookup_family(self.env.doc, f), rc.bold, rc.italic)));
+        let primary_ea = wanted_ea.filter(|(_, r)| !r.substituted || r.face.is_east_asian()).map(|(_, r)| r.face);
         let use_levels = para_text && !self.levels.is_empty();
         let context = if self.env.numeral == NumeralMode::Context && use_levels { context_digit_dirs(text, &self.levels, base) } else { Vec::new() };
         // A missing Thai font: one face for the run's Thai and Latin text (#1549). A run with its
@@ -952,21 +956,23 @@ impl<'a> Builder<'a> {
         // ideographs beside a Simplified-Chinese sans for the rest). Whitespace and characters the
         // primary covers don't constrain the choice. `None` keeps the per-character fallback.
         let ea_face: Option<FaceRef> = {
+            let ea_primary = primary_ea.unwrap_or(primary);
             let ea: Vec<char> = text
                 .chars()
-                .filter(|c| crate::kinsoku::is_east_asian(*c) && !primary.covers(*c) && !c.is_whitespace() && !c.is_control() && *c != SOFT_HYPHEN)
+                .filter(|c| east_asian(*c) && !ea_primary.covers(*c) && !c.is_whitespace() && !c.is_control() && *c != SOFT_HYPHEN)
                 .collect();
             if ea.is_empty() {
                 None
             } else {
-                wordcraft_fonts::FontDb::global().fallback_for_run(&ea, primary.id(), rc.bold, rc.italic).map(|f| FaceRef::of(&f))
+                wordcraft_fonts::FontDb::global().fallback_for_run(&ea, ea_primary.id(), rc.bold, rc.italic).map(|f| FaceRef::of(&f))
             }
         };
         // Split by font coverage (fallback faces), small caps case, script formatting and direction.
         let mut seg_start = 0;
         let mut cur: Option<SegKey> = None;
         let mut segs: Vec<(usize, usize, SegKey)> = Vec::new();
-        for (i, c) in text.char_indices() {
+        let mut chars = text.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
             let rtl = use_levels && self.levels.get(base + i).is_some_and(|l| l % 2 == 1);
             // A symbol-font character becomes its Unicode symbol (#776).
             let c = show(c);
@@ -980,21 +986,32 @@ impl<'a> Builder<'a> {
                 _ => rc_cs.is_some() && rc.uses_complex(dc),
             };
             let prim = if complex { primary_cs.unwrap_or(primary) } else { primary };
-            let face = match cur {
+            let mut face = match cur {
                 Some(k) if mark => k.face,
                 _ if !complex && east_asian(c) && primary_ea.is_some_and(|f| f.covers(c)) => primary_ea,
                 // The run's one substitute face for a missing Thai font (#1549).
                 _ if !c.is_control() && c != SOFT_HYPHEN && run_face.is_some_and(|f| f.covers(dc)) => run_face,
                 _ if prim.covers(dc) || c.is_whitespace() || c.is_control() || c == SOFT_HYPHEN => None,
-                // Stay in the fallback face the word started in while it covers the letters.
+                // The run's unified East Asian fallback takes precedence over the previous run.
+                _ if !complex && east_asian(c) && ea_face.is_some_and(|f| f.covers(dc)) => ea_face,
                 Some(SegKey { face: Some(f), .. }) if f.covers(dc) => Some(f),
-                // The run's unified East Asian face, when one face covers the whole run.
-                _ if !complex && ea_face.is_some() && crate::kinsoku::is_east_asian(c) => ea_face,
                 _ => {
                     let (bold, italic) = if complex { (rc.bold_cs, rc.italic_cs) } else { (rc.bold, rc.italic) };
                     wordcraft_fonts::FontDb::global().fallback_styled(dc, prim.id(), bold, italic).map(|f| FaceRef::of(&f))
                 }
             };
+            // A decomposed tone mark must stay with its letter in a face that covers both.
+            let accent = |ch: &char| matches!(*ch, '\u{0300}'..='\u{036f}');
+            if !mark && chars.peek().is_some_and(|(_, next)| accent(next)) {
+                let mut marks = chars.clone().map(|(_, ch)| ch).take_while(accent);
+                let selected = face.unwrap_or(prim);
+                if marks.any(|ch| !selected.covers(ch)) {
+                    let cluster: Vec<_> = std::iter::once(dc).chain(chars.clone().map(|(_, ch)| ch).take_while(accent)).collect();
+                    let (bold, italic) = if complex { (rc.bold_cs, rc.italic_cs) } else { (rc.bold, rc.italic) };
+                    face =
+                        wordcraft_fonts::FontDb::global().fallback_for_run(&cluster, selected.id(), bold, italic).map(|f| FaceRef::of(&f)).or(face);
+                }
+            }
             let small = rc.small_caps && !rc.caps && c.is_lowercase();
             let k = SegKey { face, small, complex, rtl };
             match cur {
@@ -1132,6 +1149,10 @@ impl<'a> Builder<'a> {
 
     /// One cluster for a whole object with its display text (fields, note references).
     fn shape_atomic(&mut self, text: &str, start: usize, end: usize, rc: &Arc<ResolvedChar>) {
+        self.shape_atomic_clusters(text, start, end, rc);
+    }
+
+    fn shape_atomic_clusters(&mut self, text: &str, start: usize, end: usize, rc: &Arc<ResolvedChar>) -> Vec<Cluster> {
         let before = self.clusters.len();
         self.shape_with(text, start, rc, None, false);
         let added: Vec<Cluster> = self.clusters.drain(before..).collect();
@@ -1151,7 +1172,7 @@ impl<'a> Builder<'a> {
                 obj_d: 0.0,
                 dot: false,
             });
-            return;
+            return added;
         };
         // Merge into one cluster: rebase glyph dx onto the first cluster, and keep each glyph's
         // text (a ligature's glyph takes the letters of the clusters after it that have none).
@@ -1176,6 +1197,7 @@ impl<'a> Builder<'a> {
         let g1 = added.last().map(|c| c.g1).unwrap_or(g0);
         self.shown.push((self.clusters.len(), text.to_string(), ranges));
         self.clusters.push(Cluster { start, end, adv: x, kind: ClKind::Text, style, g0, g1, break_after: false, obj_h: 0.0, obj_d: 0.0, dot: false });
+        added
     }
 
     /// Shape `texts` on top of one another as one cluster for `start..end`: each aligned within
@@ -1333,7 +1355,12 @@ impl Builder<'_> {
         rc: &Arc<ResolvedChar>,
         ruby_rc: &Arc<ResolvedChar>,
     ) -> Option<RubyLayout> {
-        self.shape_atomic(base, start, end, rc);
+        let base_clusters = self.shape_atomic_clusters(base, start, end, rc);
+        let base_styles = if base_clusters.first().is_some_and(|first| base_clusters.iter().any(|c| c.style != first.style)) {
+            base_clusters.iter().flat_map(|c| (c.g0..c.g1).map(|_| c.style)).collect()
+        } else {
+            Vec::new()
+        };
         let ci = self.clusters.len().checked_sub(1)?;
         let (bc, bg) = (self.clusters.len(), self.glyphs.len());
         self.shape_with(ruby, 0, ruby_rc, None, false);
@@ -1372,8 +1399,14 @@ impl Builder<'_> {
             g.dx += shift;
         }
         c.adv = w;
-        c.obj_h = raise + ascent;
-        Some(RubyLayout { cluster: ci, glyphs, text: ruby.to_string(), ranges, raise })
+        let (base_ascent, base_descent) = base_clusters
+            .iter()
+            .filter_map(|c| self.styles.get(c.style as usize))
+            .fold((0.0f32, 0.0f32), |(a, d), s| (a.max(s.ascent), d.max(s.descent)));
+        c.obj_h = (raise + ascent).max(base_ascent);
+        c.obj_d = base_descent;
+        let reading_span = x0..(x - gap).max(x0);
+        Some(RubyLayout { cluster: ci, glyphs, text: ruby.to_string(), ranges, reading_span, base_styles, raise })
     }
 }
 
@@ -1664,25 +1697,36 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     // not shown and, without markup, tracked deletions are left out, so a space or soft hyphen there
     // is no place to break, and words are hyphenated as they read.
     // The text and, for each char of it, its end there and in `p.text`.
-    let (text, ends): (std::borrow::Cow<str>, Vec<(usize, usize)>) = if skip.is_empty() {
+    let remap = !skip.is_empty() || !rubies.is_empty();
+    let (text, ends): (std::borrow::Cow<str>, Vec<(usize, usize)>) = if !remap {
         (p.text.as_str().into(), Vec::new())
     } else {
         let (mut text, mut ends) = (String::new(), Vec::new());
         let mut next = skip.iter().peekable();
+        let mut bases = rubies.iter().filter_map(|r| b.clusters.get(r.cluster).map(|c| (c.start, r.cluster))).peekable();
         for (i, c) in p.text.char_indices() {
             // `skip` is in order: skip the ranges that end here, then is `i` in the next one?
             while next.next_if(|r| r.end <= i).is_some() {}
             if next.peek().is_some_and(|r| r.start <= i) {
                 continue;
             }
-            text.push(c);
+            // Look through ruby to its base for kinsoku. Map only the outside boundaries back,
+            // since the guide and its base move together as one cluster.
+            if let Some((_, cluster)) = bases.next_if(|(start, _)| *start == i)
+                && let Ok(shown_index) = b.shown.binary_search_by_key(&cluster, |(k, _, _)| *k)
+                && let Some((_, shown, _)) = b.shown.get(shown_index)
+            {
+                text.push_str(shown);
+            } else {
+                text.push(c);
+            }
             ends.push((text.len(), i + c.len_utf8()));
         }
         (text.into(), ends)
     };
     // The end of a char in `text` → the same place in `p.text`.
     let to_para = |i: usize| -> Option<usize> {
-        if skip.is_empty() { Some(i) } else { ends.binary_search_by_key(&i, |e| e.0).ok().and_then(|k| ends.get(k)).map(|e| e.1) }
+        if !remap { Some(i) } else { ends.binary_search_by_key(&i, |e| e.0).ok().and_then(|k| ends.get(k)).map(|e| e.1) }
     };
     let mut found = Vec::new();
     for (i, o) in unicode_linebreak::linebreaks(&text) {
@@ -2197,6 +2241,7 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
         let (mut asc, mut desc) = (0.0f32, 0.0f32);
         // The tallest picture on the line (it sits on the baseline).
         let mut obj_asc = 0.0f32;
+        let mut ruby_asc = 0.0f32;
         let mut any = false;
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
@@ -2219,7 +2264,10 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
                     }
                 } else {
                     // `obj_h` is set on text clusters only under ruby text, which the line grows to fit.
-                    ((st.ascent + st.shift.max(0.0)).max(c.obj_h + st.shift), st.descent + (-st.shift).max(0.0))
+                    if c.obj_h > 0.0 {
+                        ruby_asc = ruby_asc.max(c.obj_h + st.shift);
+                    }
+                    ((st.ascent + st.shift.max(0.0)).max(ruby_asc), st.descent.max(c.obj_d) + (-st.shift).max(0.0))
                 };
                 asc = asc.max(a);
                 desc = desc.max(d);
@@ -2256,9 +2304,14 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
         let pictures = if obj_asc > asc { obj_asc + desc } else { 0.0 };
         // Document grid: the line takes whole line pitches, its text centred in them.
         let (height, centred) = match (rp.line_spacing, grid) {
-            (LineSpacing::Multiple(m), Some(g)) => ((g.snap_height(natural) * m).max(g.snap_height(pictures)), true),
+            (LineSpacing::Multiple(m), Some(g)) => (
+                (g.snap_height(natural) * m).max(g.snap_height(pictures)).max(if ruby_asc > 0.0 { g.snap_height(ruby_asc + desc) } else { 0.0 }),
+                true,
+            ),
             (LineSpacing::AtLeast(v), Some(g)) => (g.snap_height(natural.max(pictures)).max(v), true),
-            (LineSpacing::Multiple(m), None) => ((text_natural * m + label_extra).max(text_pictures), false),
+            (LineSpacing::Multiple(m), None) => {
+                ((text_natural * m + label_extra).max(text_pictures).max(if ruby_asc > 0.0 { ruby_asc + desc } else { 0.0 }), false)
+            }
             (LineSpacing::AtLeast(v), None) => (natural.max(text_pictures).max(v), false),
             (LineSpacing::Exactly(v), _) => (v, false),
         };
@@ -2266,7 +2319,8 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
             let up = asc.max(obj_asc);
             top + ((height - up - desc) / 2.0).max(0.0) + up
         } else {
-            top + baseline_offset(rp.line_spacing, asc, height, desc).max(obj_asc.min(height - desc))
+            let required = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { obj_asc } else { obj_asc.max(ruby_asc) };
+            top + baseline_offset(rp.line_spacing, asc, height, desc).max(required.min(height - desc))
         };
 
         // Alignment / justification (trailing spaces hang).
